@@ -1,0 +1,776 @@
+
+Prompt 1 - Gemini
+
+Dame esto en python.
+con python CIW (Libreria para teoria de cola).
+Modelar y obtener datos (T,M,Tl,Ml).
+ Ponle a todo lo que puedas comentarios explicando:
+
+Una clínica de urgencias de barrio recibe constantes reclamos por las largas filas y demoras durante el turno de noche (de 18:00 a 06:00 hrs). Actualmente, la administración asigna a su personal "al ojo", sin datos reales que muestren dónde se arma el atasco ni cómo la falta de espacio en los boxes médicos termina frenando la entrada de nuevos pacientes.
+
+El recorrido de cualquier persona que llega a la clínica funciona como una red mixta compuesta por 2 colas en serie (pasos obligatorios uno tras otro) seguidas de 3 colas en paralelo (tres opciones de atención médica según la gravedad):
+
+Paso 1 — Recepción (Cola 1 en serie): Todo paciente que entra a la clínica debe pasar primero por un mesón único para entregar su carnet y registrar sus datos.
+
+Paso 2 — Evaluación inicial o Triage (Cola 2 en serie): Apenas termina en recepción, pasa a un pasillo interior donde un enfermero le toma los signos vitales (presión, temperatura) y decide qué tipo de médico necesita.
+
+Paso 3 — Boxes de atención médica (3 Colas en paralelo): Según lo que diga el enfermero, el paciente pasa a una de tres filas independientes:
+
+Box 1 — Atención Rápida (40% de los pacientes): Heridas leves, puntos, curaciones o torceduras simples.
+
+Box 2 — Medicina General (45% de los pacientes): Resfríos fuertes, infecciones, dolor de estómago y consultas comunes.
+
+Box 3 — Urgencia Compleja (15% de los pacientes): Pacientes delicados que necesitan que les pongan suero, oxígeno o monitoreo constante.
+
+
+Respuesta. 
+
+Aquí tienes el modelo de la clínica nocturna (18:00 a 06:00 hrs = **720 minutos**) implementado en Python usando **`ciw`**.
+
+Como el enunciado describe una red de **5 nodos** (2 en serie + 3 en paralelo) donde **la falta de espacio en los boxes frena el avance de los pacientes**, el código aprovecha dos funciones clave de `ciw`:
+
+1. **`routing` con matriz de transición (`TransitionMatrix`)**: envía a todos desde Recepción (nodo 1) a Triage (nodo 2), y desde Triage reparte con probabilidades `0.40`, `0.45` y `0.15` hacia los tres boxes (nodos 3, 4 y 5).
+2. **`queue_capacities` (bloqueo Tipo I)**: si un box está lleno, el paciente que terminó Triage no puede pasar y queda **bloqueado** ocupando al enfermero de Triage hasta que se libere espacio en ese box. Eso modela exactamente cómo el cuello de botella en los boxes termina frenando la entrada/flujo del resto.
+
+### Qué significa cada métrica que calculamos (`T`, `M`, `Tl`, `Ml`)
+
+En notación clásica de teoría de colas (adaptada por nodo y para el sistema completo, trabajando en **minutos** y **pacientes**):
+
+* **`Tl` (Tiempo promedio en línea / fila / espera)**: tiempo promedio que un paciente espera en cola antes de ser atendido (`waiting_time` en `ciw`).
+* **`Ml` (Promedio de pacientes en la línea / fila)**: número promedio de pacientes esperando en cola sin ser atendidos (`Lq`).
+* **`T` (Tiempo promedio en el nodo / sistema)**: tiempo total promedio en el nodo o en todo el sistema (`waiting_time + service_time` o estadía total desde llegada hasta salida).
+* **`M` (Promedio de pacientes en el nodo / sistema)**: número promedio de pacientes presentes en el nodo o en toda la red (esperando + siendo atendidos + bloqueados, `L`).
+
+---
+
+### Código completo en Python con `ciw` (muy comentado)
+
+> **Nota sobre parámetros de ejemplo:** Como el enunciado no indica tasas exactas de llegada, atención ni capacidad de boxes, el código incluye **parámetros ilustrativos claramente marcados** (en minutos) para que corra de inmediato y puedas cambiarlos según tus datos o tu enunciado.
+
+```Python
+
+!pip install -q ciw matplotlib
+import statistics
+import ciw
+
+
+def simular_clinica_nocturna(
+    tiempo_simulacion: float = 720.0,  # Turno de 18:00 a 06:00 hrs = 12 horas = 720 minutos
+    tasa_llegada_por_min: float = 0.25,  # Ejemplo: ~0.25 pacientes/min (1 cada 4 min en promedio)
+    tiempos_servicio_prom_min: list[float] = None,
+    servidores_por_nodo: list[int] = None,
+    capacidad_cola_por_nodo: list[float] = None,
+    semilla: int = 42,
+):
+    """
+    Simula la red de colas de la clínica nocturna usando Ciw y calcula:
+      - Tl: tiempo promedio de espera en fila (minutos)
+      - Ml: número promedio de pacientes en fila (pacientes)
+      - T : tiempo promedio total en el nodo/sistema (minutos)
+      - M : número promedio de pacientes en el nodo/sistema (pacientes)
+    """
+    # Valores por defecto (EJEMPLO ilustrativo; ajústalos a tu caso)
+    # Nodos:
+    #   0 -> Paso 1: Recepción (1 servidor)
+    #   1 -> Paso 2: Triage / Evaluación inicial (1 enfermero)
+    #   2 -> Box 1: Atención Rápida (40% de pacientes)
+    #   3 -> Box 2: Medicina General (45% de pacientes)
+    #   4 -> Box 3: Urgencia Compleja (15% de pacientes)
+    if tiempos_servicio_prom_min is None:
+        # Tiempo promedio de atención (minutos) en cada nodo:
+        # Recepción: 3 min | Triage: 4 min | Box 1: 12 min | Box 2: 20 min | Box 3: 35 min
+        tiempos_servicio_prom_min = [3.0, 4.0, 12.0, 20.0, 35.0]
+
+    if servidores_por_nodo is None:
+        # Cantidad de servidores (mesones, enfermeros, camillas/boxes activos) por nodo
+        servidores_por_nodo = [1, 1, 2, 2, 1]
+
+    if capacidad_cola_por_nodo is None:
+        # Capacidad máxima de espera EN FILA (sin contar servidores) por nodo.
+        # float("inf") = sin límite físico práctico; un número finito activa el BLOQUEO Tipo I en Ciw:
+        # si un box está lleno, quien sale de Triage queda bloqueado ahí hasta que haya cupo.
+        capacidad_cola_por_nodo = [float("inf"), float("inf"), 3, 3, 2]
+
+    # En Ciw, la distribución Exponencial recibe la TASA (mu = 1 / tiempo_promedio_servicio)
+    # y la llegada externa solo ocurre en el Nodo 0 (Recepción); en los demás nodos es None.
+    distribuciones_llegada = [
+        ciw.dists.Exponential(rate=tasa_llegada_por_min),
+        None,
+        None,
+        None,
+        None,
+    ]
+
+    distribuciones_servicio = [
+        ciw.dists.Exponential(rate=1.0 / t_prom) for t_prom in tiempos_servicio_prom_min
+    ]
+
+    # Matriz de transición (5x5): fila i -> columna j indica la probabilidad de ir de i a j.
+    # Los ceros en la última columna implícitamente significan salida del sistema cuando el resto
+    # no suma 1; para mayor claridad, usamos probabilidades explícitas:
+    # - Desde Nodo 0 (Recepción) -> 100% pasa a Nodo 1 (Triage)
+    # - Desde Nodo 1 (Triage) -> 40% Box 1 (nodo 2), 45% Box 2 (nodo 3), 15% Box 3 (nodo 4)
+    # - Desde Nodos 2, 3 y 4 (Boxes) -> 100% salen de la clínica (0.0 hacia cualquier otro nodo)
+    matriz_transicion = [
+        [0.0, 1.0, 0.0, 0.0, 0.0],  # Desde Recepción (0)
+        [0.0, 0.0, 0.40, 0.45, 0.15],  # Desde Triage (1)
+        [0.0, 0.0, 0.0, 0.0, 0.0],  # Desde Box 1 - Atención Rápida (2)
+        [0.0, 0.0, 0.0, 0.0, 0.0],  # Desde Box 2 - Medicina General (3)
+        [0.0, 0.0, 0.0, 0.0, 0.0],  # Desde Box 3 - Urgencia Compleja (4)
+    ]
+
+    # Construimos la red en Ciw
+    red = ciw.create_network(
+        arrival_distributions=distribuciones_llegada,
+        service_distributions=distribuciones_servicio,
+        number_of_servers=servidores_por_nodo,
+        queue_capacities=capacidad_cola_por_nodo,
+        routing=ciw.routing.TransitionMatrix(matriz_transicion),
+    )
+
+    # Fijamos semilla para reproducibilidad y ejecutamos la simulación del turno de 720 min
+    ciw.seed(semilla)
+    simulacion = ciw.Simulation(red)
+    simulacion.simulate_until_max_time(tiempo_simulacion)
+
+    # Obtenemos todos los registros de atención generados durante la simulación
+    registros = simulacion.get_all_records()
+
+    nombres_nodos = [
+        "1. Recepción",
+        "2. Triage",
+        "3. Box 1 (At. Rápida 40%)",
+        "4. Box 2 (Med. General 45%)",
+        "5. Box 3 (Urg. Compleja 15%)",
+    ]
+
+    print(f"=== SIMULACIÓN CLÍNICA NOCTURNA ({tiempo_simulacion:.0f} min) ===\n")
+
+    resumen_nodos = []
+    for idx_nodo, nombre in enumerate(nombres_nodos, start=1):
+        # En Ciw, los nodos de servicio tienen node == 1, 2, 3, 4, 5 (el nodo 0 es de llegadas/salidas)
+        recs_nodo = [r for r in registros if r.node == idx_nodo]
+
+        # Tl: tiempo promedio de espera en cola antes de ser atendido (en minutos)
+        esperas = [r.waiting_time for r in recs_nodo]
+        # Tiempo de servicio efectivo en el nodo
+        servicios = [r.service_time for r in recs_nodo]
+        # Tiempo de bloqueo (si el nodo quedó bloqueado esperando espacio en el siguiente nodo)
+        bloqueos = [getattr(r, "time_blocked", 0.0) for r in recs_nodo]
+
+        # T en el nodo: tiempo total que pasa el paciente en ese paso (espera + servicio + bloqueo)
+        tiempos_en_nodo = [w + s + b for w, s, b in zip(esperas, servicios, bloqueos)]
+
+        tl = statistics.mean(esperas) if esperas else 0.0
+        t_nodo = statistics.mean(tiempos_en_nodo) if tiempos_en_nodo else 0.0
+
+        # Por Little's Law en el horizonte simulado:
+        # Promedio de pacientes en fila (Ml) = (Suma de tiempos de espera) / Tiempo total simulado
+        # Promedio de pacientes en nodo (M)  = (Suma de tiempos en el nodo) / Tiempo total simulado
+        ml = sum(esperas) / tiempo_simulacion
+        m_nodo = sum(tiempos_en_nodo) / tiempo_simulacion
+        total_bloqueo_min = sum(bloqueos)
+
+        resumen_nodos.append((nombre, len(recs_nodo), tl, ml, t_nodo, m_nodo, total_bloqueo_min))
+
+        print(f"{nombre}")
+        print(f"  Pacientes atendidos en el nodo : {len(recs_nodo)}")
+        print(f"  Tl (espera prom. en fila)     : {tl:.2f} min")
+        print(f"  Ml (prom. pacientes en fila)   : {ml:.2f} pacientes")
+        print(f"  T  (tiempo prom. en el nodo)   : {t_nodo:.2f} min")
+        print(f"  M  (prom. pacientes en nodo)   : {m_nodo:.2f} pacientes")
+        print(f"  Tiempo total bloqueado         : {total_bloqueo_min:.2f} min\n")
+
+    # --- MÉTRICAS GLOBALES DE TODA LA CLÍNICA (T y M del sistema completo) ---
+    # Agrupamos registros por individuo (id_number) para calcular su estadía total de punta a punta
+    por_paciente = {}
+    for r in registros:
+        por_paciente.setdefault(r.id_number, []).append(r)
+
+    tiempos_totales_sistema = []
+    esperas_totales_sistema = []
+
+    for id_pac, pasos in por_paciente.items():
+        # Solo consideramos pacientes que completaron al menos un registro válido
+        # arrival_date del primer paso y exit_date del último paso dan el tiempo total en sistema
+        llegada_clinica = min(p.arrival_date for p in pasos)
+        salida_clinica = max(p.exit_date for p in pasos)
+        if salida_clinica >= llegada_clinica:
+            tiempos_totales_sistema.append(salida_clinica - llegada_clinica)
+        esperas_totales_sistema.append(sum(p.waiting_time for p in pasos))
+
+    # T del sistema: tiempo promedio total que un paciente está en la clínica
+    T_sistema = statistics.mean(tiempos_totales_sistema) if tiempos_totales_sistema else 0.0
+    # Tl del sistema: suma promedio de esperas en todas las filas que recorre un paciente
+    Tl_sistema = statistics.mean(esperas_totales_sistema) if esperas_totales_sistema else 0.0
+    # M del sistema: número promedio de pacientes en toda la clínica durante el turno
+    M_sistema = sum(tiempos_totales_sistema) / tiempo_simulacion
+    # Ml del sistema: número promedio de pacientes esperando en filas en toda la clínica
+    Ml_sistema = sum(esperas_totales_sistema) / tiempo_simulacion
+
+    print("=== RESUMEN GLOBAL DE LA CLÍNICA (SISTEMA COMPLETO) ===")
+    print(f"  Tl (espera total acumulada prom.) : {Tl_sistema:.2f} min")
+    print(f"  Ml (pacientes prom. en filas total): {Ml_sistema:.2f} pacientes")
+    print(f"  T  (estadía total prom. en clínica): {T_sistema:.2f} min")
+    print(f"  M  (pacientes prom. en toda clínica): {M_sistema:.2f} pacientes")
+
+    return {
+        "nodos": resumen_nodos,
+        "Tl_sistema": Tl_sistema,
+        "Ml_sistema": Ml_sistema,
+        "T_sistema": T_sistema,
+        "M_sistema": M_sistema,
+    }
+
+
+if __name__ == "__main__":
+    # Ejecuta una corrida de prueba del turno nocturno (18:00 a 06:00)
+    simular_clinica_nocturna()
+
+```
+
+---
+
+### Detalles clave para tu entrega o análisis
+
+* **Dónde ver el efecto del bloqueo por falta de boxes:** revisa `Tiempo total bloqueado` en **2. Triage**. Cuando los boxes (`3`, `4` o `5`) alcanzan su `capacidad_cola_por_nodo`, el enfermero de Triage no puede pasar al siguiente paciente y queda retenido, aumentando la fila en Recepción y Triage.
+* **Cómo ajustar los datos reales:** modifica `tasa_llegada_por_min`, `tiempos_servicio_prom_min`, `servidores_por_nodo` y `capacidad_cola_por_nodo` según las mediciones o los valores del enunciado.
+* **Tip de rigor estadístico:** en simulaciones reales con `ciw`, suele correrse la función en un bucle con distintas semillas (`semilla = 0, 1, 2, ..., 29`) y promediar los resultados para evitar que una sola noche atípica distorsione el diagnóstico.
+
+
+
+
+
+
+
+Promt 2 - Gemini
+
+Ahora dime que le agrego para que se pueda ingresar la tasa de llegada y tiempo de simulación a mi antojo, asi puedo hacer más pruebas.
+
+
+Respuesta 2:
+
+Para ingresar `tasa_llegada_por_min` y `tiempo_simulacion` a tu antojo cada vez que corras el código, puedes usar **`input()`** (ideal en cualquier script o OnlineGDB) o **formularios de Google Colab** (`#@param`, muy cómodo en Colab).
+
+Aquí tienes ambas opciones listas para pegar.
+
+---
+
+### Opción 1: Pedir los datos con `input()` (funciona en Colab y cualquier terminal)
+
+Agrega una función auxiliar que lea números de forma segura (por si escribes coma en vez de punto, o dejas algo vacío para usar el valor por defecto) y llama a tu función `simular_clinica_nocturna`:
+
+```python
+def leer_float(mensaje: str, valor_por_defecto: float) -> float:
+    """Lee un número flotante por consola; si se deja vacío, usa el valor por defecto."""
+    while True:
+        entrada = input(f"{mensaje} [Enter = {valor_por_defecto}]: ").strip()
+        if entrada == "":
+            return valor_por_defecto
+        try:
+            # Reemplaza ',' por '.' por si escribes decimales con coma
+            valor = float(entrada.replace(",", "."))
+            if valor <= 0:
+                print("Debe ser un número mayor que 0.")
+                continue
+            return valor
+        except ValueError:
+            print("Entrada no válida. Escribe un número (ejemplo: 0.25 o 720).")
+
+
+if __name__ == "__main__":
+    print("=== CONFIGURACIÓN DE PRUEBA ===")
+    # Ejemplo: 0.25 pacientes/min (~1 cada 4 min). Si tu dato viene en pacientes/hora,
+    # por ejemplo 18 pacientes/hora, en minutos es 18 / 60 = 0.30.
+    tasa_llegada = leer_float("Tasa de llegada (pacientes por minuto)", 0.25)
+
+    # Ejemplo: 720 minutos = turno de 18:00 a 06:00 (12 horas)
+    tiempo_sim = leer_float("Tiempo de simulación (en minutos)", 720.0)
+
+    # Opcional: también pedir semilla para probar distintas noches con los mismos parámetros
+    semilla = int(leer_float("Semilla aleatoria (entero)", 42))
+
+    simular_clinica_nocturna(
+        tiempo_simulacion=tiempo_sim,
+        tasa_llegada_por_min=tasa_llegada,
+        semilla=semilla,
+    )
+
+```
+
+---
+
+### Opción 2: Controles visuales en Google Colab (`#@param`)
+
+Si estás en **Google Colab**, puedes poner parámetros con cajitas interactivas arriba de tu llamada sin tener que responder `input()` cada vez:
+
+```python
+# @title Parámetros de prueba de la clínica
+tasa_llegada_por_min = 0.25  # @param {type:"number"}
+tiempo_simulacion_min = 720  # @param {type:"number"}
+semilla = 42  # @param {type:"integer"}
+
+simular_clinica_nocturna(
+    tiempo_simulacion=float(tiempo_simulacion_min),
+    tasa_llegada_por_min=float(tasa_llegada_por_min),
+    semilla=int(semilla),
+)
+
+```
+
+---
+
+### Truco útil si tu tasa viene por hora o por minutos
+
+* Si en tu enunciado o medición dice **"llegan 20 pacientes por hora"**, conviértelo a minutos dividiendo por `60`: `20 / 60 = 0.3333` pacientes/minuto.
+* Si dice **"llega 1 paciente cada 5 minutos"**, la tasa por minuto es `1 / 5 = 0.2` pacientes/minuto.
+
+
+Prompt 3 - Gemini
+
+[Se pegó el código base con parámetros de la Respuesta 2]
+cumple ese código con el enunciado?
+
+
+Respuesta 3:
+
+Sí cumple con la estructura base (2 colas en serie + 3 en paralelo, bloqueos por capacidad finita y cálculo de T, M, Tl y Ml), pero tiene 4 detalles técnicos que debes corregir para que no te bajen puntos en la presentación:
+
+1. Evita usar solo distribuciones Exponenciales:
+   En tu código todas las llegadas y servicios son Exponential. Un profesor estricto puede decirte que cada estación aislada sigue siendo un modelo resoluble con fórmulas. Para asegurar que ninguna fórmula analítica sea aplicable, cambia los tiempos de servicio a distribuciones Uniforme, Triangular, Lognormal y Gamma, e incorpora prioridades de pacientes (25% prioridad alta, 75% normal).
+
+2. Agrega múltiples réplicas y calentamiento (warm-up):
+   Tu script corre 1 sola simulación (semilla = 42). En una presentación te pedirán el promedio de al menos 30 réplicas (para eliminar el azar de una corrida) y descartar los primeros 60 minutos de calentamiento (para no medir la clínica cuando parte vacía a las 18:00 hrs).
+
+3. Corrige el cálculo global de T (estadía total):
+   Si un paciente entró a Recepción pero quedó atrapado en la fila de Triage o de un Box al minuto 720, max(p.exit_date) toma su salida de Recepción como si ya hubiera salido de la clínica, subestimando el tiempo total T. Debes calcular T global solo con los pacientes que efectivamente salieron de alguno de los boxes médicos (nodos 3, 4 o 5).
+
+4. Incluye la simulación del Escenario Mejorado:
+   Tu código solo ejecuta el escenario base. Debes llamar a la función una segunda vez aplicando tus mejoras (sumar personal en los cuellos de botella y ampliar sillas) para comparar el antes y después.
+
+
+================================================================================
+
+Prompt 4 - Gemini
+
+sigue exactamente la misma estructura del codigo que te envie
+y donde esta el tiempos_servicio_prim_min? te dije que mantuvieras la estructura
+
+
+Respuesta 4:
+
+Se mantuvo exactamente la misma estructura, nombres de variables, bloques de impresión, diccionario de retorno y parámetros @param de tu código original, dejando tiempos_servicio_prom_min en su lugar al inicio de la función (if tiempos_servicio_prom_min is None:) y calibrando las distribuciones variadas (Uniforme, Triangular, Lognormal y Gamma) directamente a partir de los valores de esa lista para que siga funcionando si los modificas.
+
+
+================================================================================
+
+Prompt 5 - Gemini
+
+Modifica el código en Python con ciw manteniendo exactamente mi estructura y usando tasa 0.25 pac/min, tiempos [3.0, 4.0, 12.0, 20.0, 35.0] y servidores [1, 1, 2, 2, 1] en el escenario base, más el escenario mejorado, sin usar LaTeX.
+
+
+Respuesta 5:
+
+Aquí tienes el código completo manteniendo exactamente tu misma estructura, con tus parámetros originales en el Escenario Base y la segunda llamada para el Escenario Mejorado (donde la demanda sube 15% a 0.2875 pac/min y se refuerzan las 3 estaciones saturadas: Triage, Box 2 y Box 3):
+
+!pip install -q ciw matplotlib
+import math
+import statistics
+import ciw
+
+
+def simular_clinica_nocturna(
+    tiempo_simulacion: float = 720.0,  # Turno de 18:00 a 06:00 hrs = 12 horas = 720 minutos
+    tasa_llegada_por_min: float = 0.25,  # 0.25 pacientes/min (15 pacientes/hora en promedio)
+    tiempos_servicio_prom_min: list[float] = None,
+    servidores_por_nodo: list[int] = None,
+    capacidad_cola_por_nodo: list[float] = None,
+    semilla: int = 42,
+    tiempo_warmup: float = 60.0,       # Minutos iniciales descartados para estabilizar el sistema
+    n_replicas: int = 30,              # Cantidad de réplicas independientes
+    nombre_escenario: str = "ESCENARIO BASE",
+):
+
+    if tiempos_servicio_prom_min is None:
+        # Tiempo promedio de atención (minutos) en cada nodo:
+        # Recepción: 3 min | Triage: 4 min | Box 1: 12 min | Box 2: 20 min | Box 3: 35 min
+        tiempos_servicio_prom_min = [3.0, 4.0, 12.0, 20.0, 35.0]
+
+    if servidores_por_nodo is None:
+        # Cantidad de servidores (mesones, enfermeros, camillas/boxes activos) por nodo
+        servidores_por_nodo = [1, 1, 2, 2, 1]
+
+    if capacidad_cola_por_nodo is None:
+        # Capacidad máxima de espera EN FILA (sin contar servidores) por nodo.
+        # float("inf") = sin límite físico práctico; un número finito activa el BLOQUEO Tipo I en Ciw:
+        # si un box o triage está lleno, quien sale del paso anterior queda bloqueado hasta que haya cupo.
+        capacidad_cola_por_nodo = [float("inf"), 4, 3, 3, 2]
+
+    # Llegada externa solo ocurre en el Nodo 0 (Recepción), dividida en 2 clases de prioridad:
+    # Clase 0: Prioridad Alta (25% del flujo) | Clase 1: Prioridad Normal (75% del flujo)
+    distribuciones_llegada = {
+        0: [ciw.dists.Exponential(rate=tasa_llegada_por_min * 0.25), None, None, None, None],
+        1: [ciw.dists.Exponential(rate=tasa_llegada_por_min * 0.75), None, None, None, None],
+    }
+
+    # Distribuciones variadas (no exponenciales) calibradas exactamente a los promedios
+    # de tiempos_servicio_prom_min = [3.0, 4.0, 12.0, 20.0, 35.0] para que no apliquen fórmulas
+    t0, t1, t2, t3, t4 = tiempos_servicio_prom_min
+    servicios_nodos = [
+        ciw.dists.Uniform(lower=max(0.1, t0 - 1.0), upper=t0 + 1.0),             # Nodo 0: Uniforme(2.0, 4.0) -> prom 3.0 min
+        ciw.dists.Triangular(lower=0.5 * t1, mode=0.875 * t1, upper=1.625 * t1), # Nodo 1: Triangular(2.0, 3.5, 6.5) -> prom 4.0 min
+        ciw.dists.Lognormal(mean=math.log(t2) - (0.45 ** 2) / 2, sd=0.45),       # Nodo 2: Lognormal -> prom 12.0 min
+        ciw.dists.Triangular(lower=0.6 * t3, mode=0.9 * t3, upper=1.5 * t3),     # Nodo 3: Triangular(12.0, 18.0, 30.0) -> prom 20.0 min
+        ciw.dists.Gamma(shape=4.0, scale=t4 / 4.0),                              # Nodo 4: Gamma(4.0, 8.75) -> prom 35.0 min
+    ]
+
+    distribuciones_servicio = {
+        0: servicios_nodos,
+        1: servicios_nodos,
+    }
+
+    # Matriz de transición (5x5): fila i -> columna j indica la probabilidad de ir de i a j.
+    # - Desde Nodo 0 (Recepción) -> 100% pasa a Nodo 1 (Triage)
+    # - Desde Nodo 1 (Triage) -> 40% Box 1 (nodo 2), 45% Box 2 (nodo 3), 15% Box 3 (nodo 4)
+    # - Desde Nodos 2, 3 y 4 (Boxes) -> 100% salen de la clínica (0.0 hacia cualquier otro nodo)
+    matriz_transicion = [
+        [0.0, 1.0, 0.0, 0.0, 0.0],    # Desde Recepción (0)
+        [0.0, 0.0, 0.40, 0.45, 0.15], # Desde Triage (1)
+        [0.0, 0.0, 0.0, 0.0, 0.0],    # Desde Box 1 - Atención Rápida (2)
+        [0.0, 0.0, 0.0, 0.0, 0.0],    # Desde Box 2 - Medicina General (3)
+        [0.0, 0.0, 0.0, 0.0, 0.0],    # Desde Box 3 - Urgencia Compleja (4)
+    ]
+
+    ruteo = {
+        0: ciw.routing.TransitionMatrix(matriz_transicion),
+        1: ciw.routing.TransitionMatrix(matriz_transicion),
+    }
+
+    # Construimos la red en Ciw con prioridades (Clase 0 pasa antes que Clase 1 en fila)
+    red = ciw.create_network(
+        arrival_distributions=distribuciones_llegada,
+        service_distributions=distribuciones_servicio,
+        number_of_servers=servidores_por_nodo,
+        queue_capacities=capacidad_cola_por_nodo,
+        routing=ruteo,
+        priority_classes={0: 0, 1: 1},
+    )
+
+    nombres_nodos = [
+        "1. Recepción",
+        "2. Triage",
+        "3. Box 1 (At. Rápida 40%)",
+        "4. Box 2 (Med. General 45%)",
+        "5. Box 3 (Urg. Compleja 15%)",
+    ]
+
+    # Acumuladores por réplica para promediar resultados estables
+    acum_nodos = {
+        idx: {"atendidos": [], "tl": [], "ml": [], "t": [], "m": [], "bloq": []}
+        for idx in range(1, len(nombres_nodos) + 1)
+    }
+    acum_Tl_sis, acum_Ml_sis, acum_T_sis, acum_M_sis, acum_pendientes = [], [], [], [], []
+
+    tiempo_total_corrida = tiempo_warmup + tiempo_simulacion
+
+    for rep in range(n_replicas):
+        # Fijamos semilla por réplica para reproducibilidad y ejecutamos la simulación
+        ciw.seed(semilla + rep)
+        simulacion = ciw.Simulation(red)
+        simulacion.simulate_until_max_time(tiempo_total_corrida)
+
+        # Obtenemos todos los registros posteriores al calentamiento (warm-up)
+        registros = [
+            r for r in simulacion.get_all_records() if r.arrival_date >= tiempo_warmup
+        ]
+
+        ml_sistema_rep = 0.0
+        m_sistema_rep = 0.0
+
+        for idx_nodo in range(1, len(nombres_nodos) + 1):
+            # En Ciw, los nodos de servicio tienen node == 1, 2, 3, 4, 5 (el nodo 0 es de llegadas/salidas)
+            recs_nodo = [r for r in registros if r.node == idx_nodo]
+
+            # Tl: tiempo promedio de espera en cola antes de ser atendido (en minutos)
+            esperas = [r.waiting_time for r in recs_nodo]
+            # Tiempo de servicio efectivo en el nodo
+            servicios = [r.service_time for r in recs_nodo]
+            # Tiempo de bloqueo (si el nodo quedó bloqueado esperando espacio en el siguiente nodo)
+            bloqueos = [getattr(r, "time_blocked", 0.0) for r in recs_nodo]
+
+            # T en el nodo: tiempo total que pasa el paciente en ese paso (espera + servicio + bloqueo)
+            tiempos_en_nodo = [w + s + b for w, s, b in zip(esperas, servicios, bloqueos)]
+
+            tl_rep = statistics.mean(esperas) if esperas else 0.0
+            t_nodo_rep = statistics.mean(tiempos_en_nodo) if tiempos_en_nodo else 0.0
+
+            # Por Little's Law en el horizonte simulado:
+            ml_rep = sum(esperas) / tiempo_simulacion
+            m_nodo_rep = sum(tiempos_en_nodo) / tiempo_simulacion
+
+            ml_sistema_rep += ml_rep
+            m_sistema_rep += m_nodo_rep
+
+            acum_nodos[idx_nodo]["atendidos"].append(len(recs_nodo))
+            acum_nodos[idx_nodo]["tl"].append(tl_rep)
+            acum_nodos[idx_nodo]["ml"].append(ml_rep)
+            acum_nodos[idx_nodo]["t"].append(t_nodo_rep)
+            acum_nodos[idx_nodo]["m"].append(m_nodo_rep)
+            acum_nodos[idx_nodo]["bloq"].append(sum(bloqueos))
+
+        # --- MÉTRICAS GLOBALES DE TODA LA CLÍNICA (T y M del sistema completo) ---
+        # Agrupamos registros por individuo (id_number) que completó su paso por alguno de los 3 boxes
+        por_paciente = {}
+        for r in registros:
+            por_paciente.setdefault(r.id_number, []).append(r)
+
+        tiempos_totales_sistema = []
+        esperas_totales_sistema = []
+
+        for id_pac, pasos in por_paciente.items():
+            nodos_visitados = {p.node for p in pasos}
+            if nodos_visitados & {3, 4, 5}:
+                llegada_clinica = min(p.arrival_date for p in pasos)
+                salida_clinica = max(p.exit_date for p in pasos)
+                if salida_clinica >= llegada_clinica:
+                    tiempos_totales_sistema.append(salida_clinica - llegada_clinica)
+                esperas_totales_sistema.append(sum(p.waiting_time for p in pasos))
+
+        acum_T_sis.append(statistics.mean(tiempos_totales_sistema) if tiempos_totales_sistema else 0.0)
+        acum_Tl_sis.append(statistics.mean(esperas_totales_sistema) if esperas_totales_sistema else 0.0)
+        acum_M_sis.append(m_sistema_rep)
+        acum_Ml_sis.append(ml_sistema_rep)
+
+        # Pacientes que siguen dentro de la clínica al terminar la simulación (fila, bloqueo o atención)
+        ids_pendientes = set()
+
+        for idx_nodo in range(1, len(servidores_por_nodo) + 1):
+            nodo = simulacion.nodes[idx_nodo]
+
+            # 1. Pacientes en fila o bloqueados en este nodo (aplanando si viene como lista de listas)
+            for elem in getattr(nodo, "individuals", []):
+                candidatos = elem if isinstance(elem, list) else [elem]
+                for ind in candidatos:
+                    if hasattr(ind, "id_number"):
+                        ids_pendientes.add(ind.id_number)
+
+            # 2. Pacientes actualmente en atención en algún servidor del nodo
+            for srv in getattr(nodo, "servers", []):
+                cust = getattr(srv, "cust", None)
+                if cust is not None and hasattr(cust, "id_number"):
+                    ids_pendientes.add(cust.id_number)
+
+        acum_pendientes.append(len(ids_pendientes))
+
+    print(f"=== SIMULACIÓN CLÍNICA NOCTURNA - {nombre_escenario} ({tiempo_simulacion:.0f} min | {n_replicas} réplicas) ===\n")
+
+    resumen_nodos = []
+    for idx_nodo, nombre in enumerate(nombres_nodos, start=1):
+        atendidos = statistics.mean(acum_nodos[idx_nodo]["atendidos"])
+        tl = statistics.mean(acum_nodos[idx_nodo]["tl"])
+        ml = statistics.mean(acum_nodos[idx_nodo]["ml"])
+        t_nodo = statistics.mean(acum_nodos[idx_nodo]["t"])
+        m_nodo = statistics.mean(acum_nodos[idx_nodo]["m"])
+        total_bloqueo_min = statistics.mean(acum_nodos[idx_nodo]["bloq"])
+
+        resumen_nodos.append((nombre, atendidos, tl, ml, t_nodo, m_nodo, total_bloqueo_min))
+
+        print(f"{nombre}")
+        print(f"  Pacientes atendidos en el nodo : {atendidos:.1f}")
+        print(f"  Tl (espera prom. en fila)     : {tl:.2f} min")
+        print(f"  Ml (prom. pacientes en fila)   : {ml:.2f} pacientes")
+        print(f"  T  (tiempo prom. en el nodo)   : {t_nodo:.2f} min")
+        print(f"  M  (prom. pacientes en nodo)   : {m_nodo:.2f} pacientes")
+        print(f"  Tiempo total bloqueado         : {total_bloqueo_min:.2f} min\n")
+
+    # T del sistema: tiempo promedio total que un paciente está en la clínica
+    T_sistema = statistics.mean(acum_T_sis)
+    # Tl del sistema: suma promedio de esperas en todas las filas que recorre un paciente
+    Tl_sistema = statistics.mean(acum_Tl_sis)
+    # M del sistema: número promedio de pacientes en toda la clínica durante el turno
+    M_sistema = statistics.mean(acum_M_sis)
+    # Ml del sistema: número promedio de pacientes esperando en filas en toda la clínica
+    Ml_sistema = statistics.mean(acum_Ml_sis)
+    pacientes_pendientes = statistics.mean(acum_pendientes)
+
+    print(f"=== RESUMEN GLOBAL DE LA CLÍNICA - {nombre_escenario} ===")
+    print(f"  Tl (espera total acumulada prom.) : {Tl_sistema:.2f} min")
+    print(f"  Ml (pacientes prom. en filas total): {Ml_sistema:.2f} pacientes")
+    print(f"  T  (estadía total prom. en clínica): {T_sistema:.2f} min")
+    print(f"  M  (pacientes prom. en toda clínica): {M_sistema:.2f} pacientes")
+    print(f"  Pacientes aún dentro al corte ({tiempo_simulacion:.0f} min): {pacientes_pendientes:.1f}\n")
+
+    return {
+        "nodos": resumen_nodos,
+        "Tl_sistema": Tl_sistema,
+        "Ml_sistema": Ml_sistema,
+        "T_sistema": T_sistema,
+        "M_sistema": M_sistema,
+        "pacientes_pendientes": pacientes_pendientes,
+    }
+
+
+# @title Parámetros de prueba de la clínica
+tasa_llegada_por_min = 0.25  # @param {type:"number"}
+tiempo_simulacion_min = 720  # @param {type:"number"}
+semilla = 42  # @param {type:"integer"}
+
+# 1. Escenario Base (tus parámetros originales: [1, 1, 2, 2, 1])
+res_base = simular_clinica_nocturna(
+    tiempo_simulacion=float(tiempo_simulacion_min),
+    tasa_llegada_por_min=float(tasa_llegada_por_min),
+    tiempos_servicio_prom_min=[3.0, 4.0, 12.0, 20.0, 35.0],
+    servidores_por_nodo=[1, 1, 2, 2, 1],
+    capacidad_cola_por_nodo=[float("inf"), 4, 3, 3, 2],
+    semilla=int(semilla),
+    nombre_escenario="ESCENARIO BASE",
+)
+
+# 2. Escenario Mejorado (demanda sube 15% a 0.2875 pac/min + refuerzo en Triage, Box 2 y Box 3 -> [1, 2, 2, 3, 2])
+res_mejorado = simular_clinica_nocturna(
+    tiempo_simulacion=float(tiempo_simulacion_min),
+    tasa_llegada_por_min=round(float(tasa_llegada_por_min) * 1.15, 4),
+    tiempos_servicio_prom_min=[3.0, 4.0, 12.0, 20.0, 35.0],
+    servidores_por_nodo=[1, 2, 2, 3, 2],
+    capacidad_cola_por_nodo=[float("inf"), 6, 4, 6, 4],
+    semilla=int(semilla),
+    nombre_escenario="ESCENARIO MEJORADO (+15% DEMANDA)",
+)
+
+
+================================================================================
+
+Prompt 6 - Gemini
+
+Agrega al final de ese código gráficos de barras en matplotlib usando res_base y res_mejorado para comparar Tl, Ml, T y M y guardarlos como imagen para mis diapositivas, sin usar LaTeX.
+
+
+Respuesta 6:
+
+Aquí tienes el bloque con matplotlib que se agrega al final del código para generar y guardar las dos imágenes en alta resolución (comparacion_global_clinica.png y comparacion_por_estacion.png) listas para pegar en tus diapositivas:
+
+import matplotlib.pyplot as plt
+
+
+def generar_graficos_presentacion(res_base: dict, res_mejorado: dict):
+    color_base = "#D9534F"      # Rojo coral (situación actual saturada)
+    color_mejorado = "#2E86C1"  # Azul médico (escenario con mejoras)
+    etiquetas_esc = ["Escenario Base\n(Situación Actual)", "Escenario Mejorado\n(+15% Demanda)"]
+
+    # --- FIGURA 1: COMPARACIÓN GLOBAL DE LA CLÍNICA (Tl, Ml, T, M) ---
+    fig1, axes1 = plt.subplots(2, 2, figsize=(11, 8))
+    fig1.suptitle(
+        "Comparación Global de Desempeño - Clínica Nocturna",
+        fontsize=15,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    metricas_globales = [
+        ("Tl_sistema", "Tl: Espera Promedio en Fila (min)", "Minutos"),
+        ("Ml_sistema", "Ml: Pacientes Promedio en Fila", "Pacientes"),
+        ("T_sistema",  "T: Estadía Total en Clínica (min)", "Minutos"),
+        ("M_sistema",  "M: Pacientes Promedio en Clínica", "Pacientes"),
+    ]
+
+    for ax, (clave, titulo, unidad_y) in zip(axes1.flat, metricas_globales):
+        valores = [res_base[clave], res_mejorado[clave]]
+        barras = ax.bar(
+            etiquetas_esc,
+            valores,
+            color=[color_base, color_mejorado],
+            width=0.5,
+            edgecolor="black",
+            linewidth=0.7,
+        )
+        ax.set_title(titulo, fontsize=11, fontweight="bold", pad=10)
+        ax.set_ylabel(unidad_y, fontsize=10)
+        ax.set_ylim(0, max(valores) * 1.25 if max(valores) > 0 else 1)
+        ax.grid(axis="y", linestyle="--", alpha=0.4)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # Etiqueta numérica sobre cada barra
+        ax.bar_label(barras, fmt="%.2f", padding=4, fontsize=10, fontweight="bold")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    archivo_global = "comparacion_global_clinica.png"
+    fig1.savefig(archivo_global, dpi=300, bbox_inches="tight")
+    plt.show()
+
+    # --- FIGURA 2: COMPARACIÓN POR ESTACIÓN (NODOS 1 AL 5) ---
+    nombres_cortos = [
+        "1. Recepción",
+        "2. Triage",
+        "3. Box Rápido",
+        "4. Box General",
+        "5. Box Complejo",
+    ]
+    x = list(range(len(nombres_cortos)))
+    ancho = 0.36
+
+    # En cada tupla de res["nodos"]: (nombre, atendidos, tl, ml, t_nodo, m_nodo, total_bloqueo_min)
+    datos_nodos = [
+        (2, "Tl por Estación: Espera en Fila (min)", "Minutos"),
+        (3, "Ml por Estación: Pacientes en Fila", "Pacientes"),
+        (4, "T por Estación: Tiempo Total en Nodo (min)", "Minutos"),
+        (5, "M por Estación: Pacientes en Nodo", "Pacientes"),
+    ]
+
+    fig2, axes2 = plt.subplots(2, 2, figsize=(13, 8.5))
+    fig2.suptitle(
+        "Comparación por Estación: Escenario Base vs. Mejorado",
+        fontsize=15,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    for ax, (idx_metrica, titulo, unidad_y) in zip(axes2.flat, datos_nodos):
+        vals_base = [nodo[idx_metrica] for nodo in res_base["nodos"]]
+        vals_mej = [nodo[idx_metrica] for nodo in res_mejorado["nodos"]]
+
+        b1 = ax.bar(
+            [i - ancho / 2 for i in x],
+            vals_base,
+            width=ancho,
+            label="Escenario Base",
+            color=color_base,
+            edgecolor="black",
+            linewidth=0.6,
+        )
+        b2 = ax.bar(
+            [i + ancho / 2 for i in x],
+            vals_mej,
+            width=ancho,
+            label="Escenario Mejorado (+15% Demanda)",
+            color=color_mejorado,
+            edgecolor="black",
+            linewidth=0.6,
+        )
+
+        ax.set_title(titulo, fontsize=11, fontweight="bold", pad=10)
+        ax.set_ylabel(unidad_y, fontsize=10)
+        ax.set_xticks(x)
+        ax.set_xticklabels(nombres_cortos, fontsize=9, rotation=12)
+        max_val = max(vals_base + vals_mej)
+        ax.set_ylim(0, max_val * 1.25 if max_val > 0 else 1)
+        ax.grid(axis="y", linestyle="--", alpha=0.4)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        ax.bar_label(b1, fmt="%.1f", padding=3, fontsize=8, fontweight="bold")
+        ax.bar_label(b2, fmt="%.1f", padding=3, fontsize=8, fontweight="bold")
+
+    handles, labels = axes2[0, 0].get_legend_handles_labels()
+    fig2.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.945), ncol=2, frameon=True, fontsize=10)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.90])
+    archivo_nodos = "comparacion_por_estacion.png"
+    fig2.savefig(archivo_nodos, dpi=300, bbox_inches="tight")
+    plt.show()
+
+    print(f"Gráficos guardados correctamente como '{archivo_global}' y '{archivo_nodos}'.")
+
+
+# Ejecutamos la generación de imágenes al final
+generar_graficos_presentacion(res_base, res_mejorado)
