@@ -1,4 +1,4 @@
-# Desempe-o_TrabajoDos_Autorregistro-01
+# Desempeño_TrabajoDos_Autorregistro-01
 Integrantes: 
 * Maritza Castillo Gómez.
 * Nicolas Soto Sanhueza. 
